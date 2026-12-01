@@ -6,8 +6,8 @@
 // ==================== [ بداية الجزء الأول 1/3 ] ====================
 
 window.APP_BRAND_CONFIG = Object.freeze({
-    appName: 'نظام الكاشير الذكي',
-    shortName: 'الكاشير الذكي',
+    appName: 'Cashier.AI',
+    shortName: 'Cashier.AI',
     version: '5.0.0',
     supportPhone: '',
     supportWhatsApp: '',
@@ -59,6 +59,7 @@ const firebaseConfig = {
 // =========================================================================
 let cloudReady = false;
 let _serverTimeOffset = 0;
+let _liveMetaRef = null;
 
 function getActiveStoreId() {
     let raw = '';
@@ -558,6 +559,31 @@ function _internalSetItem(key, value) {
     }
 }
 
+function _internalSetBatchAtomic(entries) {
+    if (!Array.isArray(entries) || entries.length === 0) return Promise.resolve(true);
+    let idbEntries = [];
+    entries.forEach(([key, value]) => {
+        let k = String(key);
+        let strVal = String(value);
+        if (k.startsWith('seraj_trimmed_')) return;
+        if (k.startsWith('seraj_cloud_cache_') && window.SerajAuth && typeof window.SerajAuth.isOfflineSinglePlan === 'function' && window.SerajAuth.isOfflineSinglePlan()) {
+            return;
+        }
+        window._serajRAM.set(k, strVal);
+        if (k.startsWith('seraj_')) idbEntries.push([k, strVal]);
+        if (_isHeavyStorageKey(k)) {
+            try { _rawNativeRemoveItem(k); } catch (e) {}
+        } else {
+            try { _rawNativeSetItem(k, strVal); } catch (e) {}
+        }
+        _broadcastTabChange('kv_update', k, strVal);
+    });
+    if (idbEntries.length > 0 && window.SerajMegaDB && typeof window.SerajMegaDB.setBatch === 'function') {
+        return window.SerajMegaDB.setBatch(idbEntries);
+    }
+    return Promise.resolve(true);
+}
+
 // استقبال التحديثات اللحظية من التبويبات الأخرى (BroadcastChannel + storage event)
 if (_serajBroadcast) {
     _serajBroadcast.onmessage = (event) => {
@@ -672,6 +698,229 @@ window.SerajAudio = {
 
     playError: function() {
         this.beep(220, 0.25, 'sawtooth', 0.2);
+    },
+
+    _voices: [],
+    _voicesLoaded: false,
+    _speechUnlocked: false,
+    _speechHooksBound: false,
+    _activeUtterance: null,
+    _unlockUtterance: null,
+    _speakTimer: null,
+    _watchdogTimer: null,
+
+    initSpeech: function() {
+        if (typeof window === 'undefined' || !('speechSynthesis' in window)) return false;
+        const loadVoices = () => {
+            try {
+                let list = window.speechSynthesis.getVoices() || [];
+                if (list.length > 0) {
+                    this._voices = list;
+                    this._voicesLoaded = true;
+                }
+            } catch (e) {}
+        };
+        loadVoices();
+        if (!this._speechHooksBound) {
+            this._speechHooksBound = true;
+            try {
+                if (typeof window.speechSynthesis.addEventListener === 'function') {
+                    window.speechSynthesis.addEventListener('voiceschanged', loadVoices);
+                } else if ('onvoiceschanged' in window.speechSynthesis) {
+                    window.speechSynthesis.onvoiceschanged = loadVoices;
+                }
+            } catch (e) {}
+        }
+        return true;
+    },
+
+    hasArabicSupport: function() {
+        if (!('speechSynthesis' in window)) return false;
+        let list = (this._voices && this._voices.length > 0) ? this._voices : (window.speechSynthesis.getVoices() || []);
+        if (list.length > 0) {
+            this._voices = list;
+            this._voicesLoaded = true;
+        }
+        if (!list.length) return null; // لم تكتمل قائمة الأصوات بعد
+        return list.some(v => v && String(v.lang || '').toLowerCase().replace('_', '-').startsWith('ar'));
+    },
+
+    _pickArabicVoice: function() {
+        if (!('speechSynthesis' in window)) return null;
+        let list = (this._voices && this._voices.length > 0) ? this._voices : (window.speechSynthesis.getVoices() || []);
+        if (list.length > 0) {
+            this._voices = list;
+            this._voicesLoaded = true;
+        }
+        if (!list.length) return null;
+        // تفضيل الأصوات المثبتة محلياً فقط لتجنب الصمت التام عند إسناد صوت شبكي غير متاح على الهاتف
+        let localVoices = list.filter(v => v && v.localService === true);
+        const byLang = (pool, prefix) => pool.find(v => v && String(v.lang || '').toLowerCase().replace('_', '-').startsWith(prefix));
+        return byLang(localVoices, 'ar-eg') || byLang(localVoices, 'ar-sa') || byLang(localVoices, 'ar') || null;
+    },
+
+    _cleanSpeechText: function(rawText) {
+        let str = String(rawText ?? '')
+            .replace(/<[^>]*>/g, ' ')
+            .replace(/[*_#\[\]"{}|~`^<>•●▪▫—–]/g, ' ');
+        try {
+            str = str.replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/gu, ' ');
+        } catch (e) {}
+        return str.replace(/\s+/g, ' ').trim();
+    },
+
+    // يُستخدم فقط قبل الطلبات غير المتزامنة (مثل fetch في ai_brain.js) ولا يُدرج قبل الأوامر المحلية المتزامنة
+    unlockSpeech: function(force = false) {
+        if (!('speechSynthesis' in window)) return false;
+        this.initSpeech();
+        try {
+            if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+        } catch (e) {}
+        if (this._speechUnlocked && !force) return true;
+        try {
+            if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+                this._speechUnlocked = true;
+                return true;
+            }
+            let silentMsg = new SpeechSynthesisUtterance(' ');
+            silentMsg.lang = 'ar-EG';
+            silentMsg.volume = 0;
+            silentMsg.rate = 2;
+            this._unlockUtterance = silentMsg;
+            silentMsg.onend = () => { if (this._unlockUtterance === silentMsg) this._unlockUtterance = null; };
+            silentMsg.onerror = () => { if (this._unlockUtterance === silentMsg) this._unlockUtterance = null; };
+            window.speechSynthesis.speak(silentMsg);
+            this._speechUnlocked = true;
+            return true;
+        } catch (e) {
+            return false;
+        }
+    },
+
+    stopSpeech: function() {
+        if (this._speakTimer) {
+            clearTimeout(this._speakTimer);
+            this._speakTimer = null;
+        }
+        if (this._watchdogTimer) {
+            clearTimeout(this._watchdogTimer);
+            this._watchdogTimer = null;
+        }
+        this._activeUtterance = null;
+        this._unlockUtterance = null;
+        if ('speechSynthesis' in window) {
+            try { window.speechSynthesis.cancel(); } catch (e) {}
+        }
+    },
+
+    speak: function(text, options = {}) {
+        if (!('speechSynthesis' in window)) return false;
+        this.initSpeech();
+        let clean = this._cleanSpeechText(text);
+        if (!clean) return false;
+
+        if (this._speakTimer) {
+            clearTimeout(this._speakTimer);
+            this._speakTimer = null;
+        }
+        if (this._watchdogTimer) {
+            clearTimeout(this._watchdogTimer);
+            this._watchdogTimer = null;
+        }
+
+        let rate = Number(options.rate) || 1.03;
+        let pitch = Number(options.pitch) || 1;
+
+        let chunks = [];
+        let remaining = clean;
+        while (remaining.length > 180) {
+            let slice = remaining.slice(0, 180);
+            let splitAt = Math.max(slice.lastIndexOf('،'), slice.lastIndexOf('.'), slice.lastIndexOf('؛'), slice.lastIndexOf(' '));
+            if (splitAt < 40) splitAt = 180;
+            chunks.push(remaining.slice(0, splitAt + 1).trim());
+            remaining = remaining.slice(splitAt + 1).trim();
+        }
+        if (remaining) chunks.push(remaining);
+
+        const clearWatchdog = () => {
+            if (this._watchdogTimer) {
+                clearTimeout(this._watchdogTimer);
+                this._watchdogTimer = null;
+            }
+        };
+
+        const speakNextChunk = (idx, forceNoVoice = false) => {
+            clearWatchdog();
+            if (idx >= chunks.length) {
+                this._activeUtterance = null;
+                return;
+            }
+            try {
+                let voice = forceNoVoice ? null : this._pickArabicVoice();
+                let utter = new SpeechSynthesisUtterance(chunks[idx]);
+                utter.lang = (voice && voice.lang) ? voice.lang : 'ar-EG';
+                if (voice) utter.voice = voice;
+                utter.rate = rate;
+                utter.pitch = pitch;
+                utter.volume = 1;
+
+                let started = false;
+                let usedVoice = Boolean(voice);
+                this._activeUtterance = utter;
+
+                utter.onstart = () => {
+                    started = true;
+                    clearWatchdog();
+                };
+                utter.onend = () => {
+                    clearWatchdog();
+                    if (this._activeUtterance === utter) {
+                        speakNextChunk(idx + 1, forceNoVoice);
+                    }
+                };
+                utter.onerror = () => {
+                    clearWatchdog();
+                    if (this._activeUtterance !== utter) return;
+                    if (!forceNoVoice && usedVoice) {
+                        try { window.speechSynthesis.cancel(); } catch (e) {}
+                        speakNextChunk(idx, true);
+                    } else {
+                        this._activeUtterance = null;
+                    }
+                };
+
+                if (window.speechSynthesis.paused) {
+                    try { window.speechSynthesis.resume(); } catch (e) {}
+                }
+                window.speechSynthesis.speak(utter);
+                this._speechUnlocked = true;
+
+                // مؤقت مراقبة 1200ms: يعيد المحاولة بدون voice object فقط إن لم يبدأ النطق وكان voice معيناً
+                if (!forceNoVoice && usedVoice) {
+                    this._watchdogTimer = setTimeout(() => {
+                        this._watchdogTimer = null;
+                        if (this._activeUtterance === utter && !started && !window.speechSynthesis.speaking) {
+                            try { window.speechSynthesis.cancel(); } catch (e) {}
+                            speakNextChunk(idx, true);
+                        }
+                    }, 1200);
+                }
+            } catch (e) {
+                this._activeUtterance = null;
+            }
+        };
+
+        try {
+            if (this._unlockUtterance || window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+                this._unlockUtterance = null;
+                window.speechSynthesis.cancel();
+            }
+            // النطق المباشر المتزامن داخل تفاعل المستخدم بدون أي setTimeout مسبق
+            speakNextChunk(0, false);
+            return true;
+        } catch (e) {
+            return false;
+        }
     }
 };
 
@@ -810,6 +1059,70 @@ window.SerajUI = {
         return true;
     },
 
+    // تبديل نافذة منبثقة بأخرى مباشرة دون استدعاء history.back() لمنع إغلاق النافذة الجديدة بالخطأ
+    replaceModal: function(oldModalOrId, newModalOrId, options = {}) {
+        let oldId = typeof oldModalOrId === 'string' ? oldModalOrId : (oldModalOrId ? oldModalOrId.id : null);
+        let newEl = typeof newModalOrId === 'string' ? document.getElementById(newModalOrId) : newModalOrId;
+        if (!newEl) return false;
+        let newId = newEl.id || ('modal_' + Date.now());
+        if (!newEl.id) newEl.id = newId;
+
+        let inheritedHistory = false;
+        if (oldId) {
+            let oldIdx = this._modalStack.findIndex(m => m.id === oldId);
+            if (oldIdx > -1) {
+                let oldEntry = this._modalStack.splice(oldIdx, 1)[0];
+                if (oldEntry) {
+                    inheritedHistory = Boolean(oldEntry.pushedHistory);
+                    if (oldEntry.el) {
+                        if (oldEntry.removeOnClose && oldEntry.el.parentNode) {
+                            oldEntry.el.parentNode.removeChild(oldEntry.el);
+                        } else {
+                            oldEntry.el.style.display = 'none';
+                        }
+                    }
+                    if (typeof oldEntry.onClose === 'function') {
+                        try { oldEntry.onClose(); } catch (e) {}
+                    }
+                }
+            } else {
+                let oldFallback = typeof oldModalOrId === 'string' ? document.getElementById(oldModalOrId) : oldModalOrId;
+                if (oldFallback) oldFallback.style.display = 'none';
+            }
+        }
+
+        if (this._modalStack.some(m => m.id === newId)) {
+            newEl.style.display = options.display || 'flex';
+            return true;
+        }
+
+        newEl.style.display = options.display || 'flex';
+        let newEntry = {
+            id: newId,
+            el: newEl,
+            onClose: typeof options.onClose === 'function' ? options.onClose : null,
+            removeOnClose: Boolean(options.removeOnClose),
+            stopMediaOnClose: options.stopMediaOnClose !== false,
+            pushedHistory: false
+        };
+
+        if (options.useHistory !== false && window.history) {
+            try {
+                if (inheritedHistory && typeof window.history.replaceState === 'function') {
+                    window.history.replaceState({ serajModalId: newId, ts: Date.now() }, '', window.location.href);
+                    newEntry.pushedHistory = true;
+                } else if (typeof window.history.pushState === 'function') {
+                    window.history.pushState({ serajModalId: newId, ts: Date.now() }, '', window.location.href);
+                    newEntry.pushedHistory = true;
+                }
+            } catch (e) {}
+        }
+
+        this._modalStack.push(newEntry);
+        this.armClickShield(360);
+        return true;
+    },
+
     // حارس اللمس لمنع تكرار الضغط واختراق الضغطة (Ghost Click) والاختيار أثناء التمرير
     bindSafeTap: function(element, handler, cooldownMs = 380) {
         if (!element || typeof handler !== 'function') return;
@@ -868,20 +1181,244 @@ window.SerajUI = {
         } else {
             element.addEventListener('click', wrapped);
         }
+    },
+
+    _selectInterceptorBound: false,
+    _lastSelectOpenTs: 0,
+
+    openSelectPicker: function(selectEl) {
+        if (!selectEl || selectEl.tagName !== 'SELECT' || selectEl.disabled) return false;
+        if (Date.now() < this._clickShieldUntil) return false;
+        try { selectEl.blur(); } catch (e) {}
+
+        let oldPicker = document.getElementById('seraj-custom-select-picker');
+        if (oldPicker) this.closeModal(oldPicker);
+
+        let titleText = 'اختر من القائمة';
+        try {
+            let row = selectEl.closest('.compact-row, .form-group, .field-group');
+            let lbl = row ? row.querySelector('label') : null;
+            if (lbl && lbl.textContent.trim()) {
+                titleText = lbl.textContent.replace(/[:：]+$/, '').trim();
+            }
+        } catch (e) {}
+
+        let modal = document.createElement('div');
+        modal.id = 'seraj-custom-select-picker';
+        modal.className = 'seraj-select-picker-overlay';
+        modal.style.cssText = 'position:fixed; inset:0; width:100%; height:100%; background:var(--overlay-bg, rgba(7,9,19,0.86)); z-index:100020; display:none; justify-content:center; align-items:center; padding:16px; direction:rtl; box-sizing:border-box;';
+
+        let box = document.createElement('div');
+        box.className = 'seraj-select-picker-box';
+        box.style.cssText = 'background:var(--bg-dark-2, var(--bg-panel, #0b0d1e)); color:var(--text-main, #ffffff); border:2px solid var(--neon-border, var(--neon-cyan, #3b82f6)); border-radius:18px; width:100%; max-width:420px; max-height:78dvh; display:flex; flex-direction:column; overflow:hidden; box-shadow:0 12px 36px var(--shadow-dark, rgba(0,0,0,0.85)); box-sizing:border-box;';
+        box.onclick = (e) => e.stopPropagation();
+
+        let header = document.createElement('div');
+        header.style.cssText = 'padding:13px 16px; background:var(--table-header-bg, var(--bg-card, #162038)); border-bottom:2px solid var(--neon-border, var(--neon-cyan, #3b82f6)); display:flex; justify-content:space-between; align-items:center; flex-shrink:0;';
+        header.innerHTML = `<span style="font-size:16px; font-weight:bold; color:var(--text-main, #ffffff);">${window.Utils.sanitizeHTML(titleText)}</span><button type="button" id="seraj-picker-close-x" style="background:transparent; border:1.5px solid var(--neon-border-soft, rgba(59,130,246,0.4)); color:var(--text-main, #ffffff); border-radius:8px; padding:3px 10px; font-weight:bold; font-size:14px; cursor:pointer;">✖</button>`;
+
+        let listWrap = document.createElement('div');
+        listWrap.className = 'seraj-select-picker-list';
+        listWrap.style.cssText = 'flex:1; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch; overscroll-behavior:contain; padding:6px 0;';
+
+        let selectedElToScroll = null;
+        const appendOptionRow = (opt) => {
+            if (!opt || opt.hidden) return;
+            let isSelected = (opt.index === selectEl.selectedIndex);
+            let isDisabled = Boolean(opt.disabled || (opt.parentElement && opt.parentElement.tagName === 'OPTGROUP' && opt.parentElement.disabled));
+
+            let item = document.createElement('div');
+            item.className = 'seraj-select-picker-item' + (isSelected ? ' is-selected' : '') + (isDisabled ? ' is-disabled' : '');
+            item.style.cssText = [
+                'padding:13px 16px;',
+                'border-bottom:1px solid var(--neon-border-soft, rgba(59,130,246,0.22));',
+                'display:flex;',
+                'justify-content:space-between;',
+                'align-items:center;',
+                'gap:10px;',
+                'font-size:15px;',
+                'font-weight:bold;',
+                isSelected
+                    ? 'background:var(--row-active-bg, #1e293b); color:var(--accent-green, var(--neon-green, #00ff66)); border-right:4px solid var(--accent-green, var(--neon-green, #00ff66));'
+                    : 'background:transparent; color:var(--text-main, #ffffff);',
+                isDisabled ? 'opacity:0.42; cursor:not-allowed;' : 'cursor:pointer;'
+            ].join(' ');
+
+            let txtSpan = document.createElement('span');
+            txtSpan.textContent = opt.textContent || opt.label || '';
+            txtSpan.style.cssText = 'flex:1; text-align:right; line-height:1.45;';
+            item.appendChild(txtSpan);
+
+            if (isSelected) {
+                let checkSpan = document.createElement('span');
+                checkSpan.textContent = '✔';
+                checkSpan.style.cssText = 'color:var(--accent-green, var(--neon-green, #00ff66)); font-size:16px; flex-shrink:0;';
+                item.appendChild(checkSpan);
+                selectedElToScroll = item;
+            }
+
+            if (!isDisabled) {
+                this.bindSafeTap(item, (ev) => {
+                    if (ev) { ev.preventDefault(); ev.stopPropagation(); }
+                    let changed = (selectEl.selectedIndex !== opt.index || selectEl.value !== opt.value);
+                    selectEl.selectedIndex = opt.index;
+                    selectEl.value = opt.value;
+                    this.closeModal(modal);
+                    if (changed) {
+                        selectEl.dispatchEvent(new Event('input', { bubbles: true }));
+                        selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+                    }
+                }, 260);
+            }
+            listWrap.appendChild(item);
+        };
+
+        Array.from(selectEl.children).forEach(child => {
+            if (child.tagName === 'OPTGROUP') {
+                if (child.hidden) return;
+                let grp = document.createElement('div');
+                grp.className = 'seraj-select-picker-group';
+                grp.textContent = child.label || '';
+                grp.style.cssText = 'padding:8px 14px; font-size:12px; font-weight:bold; color:var(--text-muted, #94a3b8); background:var(--card-bg-alt, var(--bg-dark, #131c31)); border-bottom:1px solid var(--neon-border-soft, rgba(59,130,246,0.22)); text-align:right;';
+                listWrap.appendChild(grp);
+                Array.from(child.children).forEach(opt => { if (opt.tagName === 'OPTION') appendOptionRow(opt); });
+            } else if (child.tagName === 'OPTION') {
+                appendOptionRow(child);
+            }
+        });
+
+        if (listWrap.children.length === 0) {
+            let empty = document.createElement('div');
+            empty.textContent = 'لا توجد خيارات متاحة';
+            empty.style.cssText = 'padding:20px; text-align:center; color:var(--text-muted, #94a3b8); font-weight:bold;';
+            listWrap.appendChild(empty);
+        }
+
+        box.appendChild(header);
+        box.appendChild(listWrap);
+        modal.appendChild(box);
+        document.body.appendChild(modal);
+
+        modal.onclick = () => this.closeModal(modal);
+        let closeX = header.querySelector('#seraj-picker-close-x');
+        if (closeX) closeX.onclick = (e) => { e.stopPropagation(); this.closeModal(modal); };
+
+        this.openModal(modal, { display: 'flex', removeOnClose: true, useHistory: true, stopMediaOnClose: false });
+        if (selectedElToScroll) {
+            requestAnimationFrame(() => {
+                try { selectedElToScroll.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (e) {}
+            });
+        }
+        return true;
+    },
+
+    bindCustomSelectInterceptor: function() {
+        if (this._selectInterceptorBound || typeof document === 'undefined') return;
+        this._selectInterceptorBound = true;
+
+        const isInterceptableSelect = (node) => {
+            if (!node || node.tagName !== 'SELECT') return false;
+            if (node.disabled || node.multiple || Number(node.size || 0) > 1) return false;
+            if (node.getAttribute('data-native-select') === 'true') return false;
+            return true;
+        };
+
+        let touchState = null;
+        let mouseState = null;
+
+        document.addEventListener('touchstart', (e) => {
+            let sel = e.target && e.target.closest ? e.target.closest('select') : null;
+            if (!isInterceptableSelect(sel) || !e.touches || !e.touches[0]) {
+                touchState = null;
+                return;
+            }
+            touchState = { el: sel, x: e.touches[0].clientX, y: e.touches[0].clientY, moved: false };
+        }, { capture: true, passive: true });
+
+        document.addEventListener('touchmove', (e) => {
+            if (!touchState || !e.touches || !e.touches[0]) return;
+            let dx = Math.abs(e.touches[0].clientX - touchState.x);
+            let dy = Math.abs(e.touches[0].clientY - touchState.y);
+            if (dx > 10 || dy > 10) touchState.moved = true;
+        }, { capture: true, passive: true });
+
+        document.addEventListener('touchcancel', () => { touchState = null; }, { capture: true, passive: true });
+
+        document.addEventListener('touchend', (e) => {
+            if (!touchState) return;
+            let st = touchState;
+            touchState = null;
+            if (st.moved || !isInterceptableSelect(st.el)) return;
+            let endTarget = e.target && e.target.closest ? e.target.closest('select') : null;
+            if (endTarget !== st.el) return;
+            e.preventDefault();
+            e.stopPropagation();
+            let now = Date.now();
+            if (now < this._clickShieldUntil || (now - this._lastSelectOpenTs) < 350) return;
+            this._lastSelectOpenTs = now;
+            this.openSelectPicker(st.el);
+        }, { capture: true, passive: false });
+
+        document.addEventListener('mousedown', (e) => {
+            if (e.button !== undefined && e.button !== 0) return;
+            let sel = e.target && e.target.closest ? e.target.closest('select') : null;
+            if (!isInterceptableSelect(sel)) { mouseState = null; return; }
+            e.preventDefault();
+            mouseState = { el: sel, x: e.clientX, y: e.clientY, moved: false };
+        }, true);
+
+        document.addEventListener('mousemove', (e) => {
+            if (!mouseState) return;
+            if (Math.abs(e.clientX - mouseState.x) > 10 || Math.abs(e.clientY - mouseState.y) > 10) {
+                mouseState.moved = true;
+            }
+        }, true);
+
+        document.addEventListener('click', (e) => {
+            let sel = e.target && e.target.closest ? e.target.closest('select') : null;
+            if (!isInterceptableSelect(sel)) { mouseState = null; return; }
+            e.preventDefault();
+            e.stopPropagation();
+            let wasMoved = Boolean(mouseState && mouseState.el === sel && mouseState.moved);
+            mouseState = null;
+            if (wasMoved) return;
+            let now = Date.now();
+            if (now < this._clickShieldUntil || (now - this._lastSelectOpenTs) < 350) return;
+            this._lastSelectOpenTs = now;
+            this.openSelectPicker(sel);
+        }, true);
+
+        document.addEventListener('keydown', (e) => {
+            let sel = e.target && e.target.tagName === 'SELECT' ? e.target : null;
+            if (!isInterceptableSelect(sel)) return;
+            if ([' ', 'Enter', 'ArrowDown', 'ArrowUp'].includes(e.key)) {
+                e.preventDefault();
+                this.openSelectPicker(sel);
+            }
+        }, true);
     }
 };
 
-window.addEventListener('popstate', () => {
+window.SerajUI.bindCustomSelectInterceptor();
+window.SerajAudio.initSpeech();
+
+window.addEventListener('popstate', (event) => {
     if (window.SerajUI._ignoringBackCount > 0) {
         window.SerajUI._ignoringBackCount--;
+        if (event && typeof event.stopImmediatePropagation === 'function') {
+            event.stopImmediatePropagation();
+        }
         return;
     }
     // إغلاق الكاميرا والمايك تلقائياً عند أي رجوع
     window.SerajUI.stopAllMedia();
     if (window.SerajUI._modalStack.length > 0) {
         window.SerajUI.closeModal(null, true);
+        if (event && typeof event.stopImmediatePropagation === 'function') {
+            event.stopImmediatePropagation();
+        }
     }
-});
+}, true);
 
 window.addEventListener('pagehide', () => {
     window.SerajUI.stopAllMedia();
@@ -1254,29 +1791,49 @@ window.Utils = {
         return str.replace(/[#$\[\]\/\\]/g, '_');
     },
 
-    // توليد رقم فاتورة معروض مفصول بوضوح: S-A-100 للبيع و P-A-100 للشراء
+    // توليد رقم فاتورة معروض: أرقام صافية (100، 101...) لـ offline_single و demo، و S-A-100 / P-A-100 لـ pro و vip
     generateInvoiceId: function(type = 'sales') {
+        let isSingleOffline = Boolean(window.SerajAuth && typeof window.SerajAuth.isOfflineSinglePlan === 'function' && window.SerajAuth.isOfflineSinglePlan());
         let devPrefix = String(localStorage.getItem('seraj_device_prefix') || myDevicePrefix || 'A').trim().toUpperCase().replace(/[^A-Z0-9]/g, '') || 'A';
         let typeKey = (type === 'sales') ? 'sales' : 'purchases';
         let domainTag = (typeKey === 'sales') ? 'S' : 'P';
+        let counterKey = isSingleOffline ? 'LOCAL' : devPrefix;
 
         let counters = safeParseJSON(localStorage.getItem('seraj_invoice_counters'), { sales: {}, purchases: {} });
-        let savedMax = parseInt(counters[typeKey]?.[devPrefix], 10);
-        let maxNum = (!isNaN(savedMax) && savedMax >= 99) ? savedMax : 99;
+        let savedMax = parseInt(counters[typeKey]?.[counterKey], 10);
+        let maxNum = (!isNaN(savedMax) && savedMax >= 99 && savedMax < 100000000) ? savedMax : 99;
+        if (isSingleOffline) {
+            let legacyPrefMax = parseInt(counters[typeKey]?.[devPrefix], 10);
+            if (!isNaN(legacyPrefMax) && legacyPrefMax > maxNum && legacyPrefMax < 100000000) maxNum = legacyPrefMax;
+        }
 
         const scanInvNo = (invNoRaw) => {
             let s = String(invNoRaw || '').trim().toUpperCase();
             if (!s) return;
+            if (isSingleOffline) {
+                let matchPure = s.match(/^(\d+)$/);
+                if (matchPure) {
+                    let n = parseInt(matchPure[1], 10);
+                    if (!isNaN(n) && n < 100000000 && n > maxNum) maxNum = n;
+                    return;
+                }
+                let matchAnyPref = s.match(/^(?:[SP]-)?[A-Z0-9]+-(\d+)$/);
+                if (matchAnyPref) {
+                    let n = parseInt(matchAnyPref[1], 10);
+                    if (!isNaN(n) && n < 100000000 && n > maxNum) maxNum = n;
+                }
+                return;
+            }
             let matchNew = s.match(new RegExp(`^${domainTag}-${devPrefix}-(\\d+)$`));
             if (matchNew) {
                 let n = parseInt(matchNew[1], 10);
-                if (!isNaN(n) && n > maxNum) maxNum = n;
+                if (!isNaN(n) && n < 100000000 && n > maxNum) maxNum = n;
                 return;
             }
             let matchOld = s.match(new RegExp(`^${devPrefix}-(\\d+)$`));
             if (matchOld) {
                 let n = parseInt(matchOld[1], 10);
-                if (!isNaN(n) && n > maxNum) maxNum = n;
+                if (!isNaN(n) && n < 100000000 && n > maxNum) maxNum = n;
             }
         };
 
@@ -1305,15 +1862,15 @@ window.Utils = {
         if (window.DB && typeof window.DB._mergeInvoiceCounters === 'function') {
             let patch = {};
             patch[typeKey] = {};
-            patch[typeKey][devPrefix] = nextNum;
+            patch[typeKey][counterKey] = nextNum;
             window.DB._mergeInvoiceCounters(patch, true);
         } else {
             if (!counters[typeKey] || typeof counters[typeKey] !== 'object') counters[typeKey] = {};
-            counters[typeKey][devPrefix] = nextNum;
+            counters[typeKey][counterKey] = nextNum;
             _internalSetItem('seraj_invoice_counters', JSON.stringify(counters));
         }
 
-        return `${domainTag}-${devPrefix}-${nextNum}`;
+        return isSingleOffline ? String(nextNum) : `${domainTag}-${devPrefix}-${nextNum}`;
     },
 
     _seqInitialized: false,
@@ -1347,9 +1904,25 @@ window.Utils = {
 
         let devPrefix = String(localStorage.getItem('seraj_device_prefix') || myDevicePrefix || 'A')
             .trim().toUpperCase().replace(/[^A-Z0-9]/g, '') || 'A';
+        let devFp = '';
+        try {
+            let rawDev = String(myDeviceId || 'DEV');
+            let h = 2166136261;
+            for (let i = 0; i < rawDev.length; i++) {
+                h ^= rawDev.charCodeAt(i);
+                h = Math.imul(h, 16777619);
+            }
+            h = h >>> 0;
+            for (let j = 0; j < 3; j++) {
+                devFp += String.fromCharCode(65 + (h % 26));
+                h = Math.floor(h / 26);
+            }
+        } catch (e) {
+            devFp = 'X';
+        }
         let nextSeq = lastSeq + 1;
         _internalSetItem('seraj_short_seq_id', String(nextSeq));
-        return prefix ? `${prefix}${devPrefix}${nextSeq}` : `${devPrefix}${nextSeq}`;
+        return prefix ? `${prefix}${devPrefix}${devFp}${nextSeq}` : `${devPrefix}${devFp}${nextSeq}`;
     },
 
     // =========================================================================
@@ -1429,6 +2002,44 @@ window.Utils = {
                     }
                     .seraj-pdf-paper-sheet .val-red, .seraj-pdf-paper-sheet .text-danger, .seraj-pdf-paper-sheet .color-red-val { color: #dc2626 !important; }
                     .seraj-pdf-paper-sheet .val-green, .seraj-pdf-paper-sheet .text-success, .seraj-pdf-paper-sheet .color-green-val { color: #16a34a !important; }
+                    .html2pdf__overlay {
+                        position: fixed !important;
+                        top: 0 !important;
+                        left: 0 !important;
+                        right: auto !important;
+                        margin: 0 !important;
+                        direction: ltr !important;
+                        width: 733px !important;
+                        overflow: visible !important;
+                        pointer-events: none !important;
+                    }
+                    .html2pdf__container {
+                        position: absolute !important;
+                        top: 0 !important;
+                        left: 0 !important;
+                        right: auto !important;
+                        margin: 0 !important;
+                        padding: 0 !important;
+                        direction: ltr !important;
+                        width: 733px !important;
+                        max-width: 733px !important;
+                        overflow: visible !important;
+                        box-sizing: border-box !important;
+                    }
+                    .seraj-pdf-export-sheet {
+                        direction: rtl !important;
+                        width: 733px !important;
+                        max-width: 733px !important;
+                        min-width: 733px !important;
+                        box-sizing: border-box !important;
+                        margin: 0 !important;
+                        transform: none !important;
+                    }
+                    .seraj-pdf-export-sheet table {
+                        width: 100% !important;
+                        max-width: 100% !important;
+                        box-sizing: border-box !important;
+                    }
                 `;
                 document.head.appendChild(styleTag);
             }
@@ -1530,11 +2141,14 @@ window.Utils = {
                 let previewSheet = modal.querySelector('#seraj-pdf-preview-sheet');
                 if (!previewSheet) return;
 
+                const PDF_INNER_WIDTH = 733;
                 let offscreenHost = document.createElement('div');
-                offscreenHost.style.cssText = 'position:fixed; inset:0; overflow:hidden; opacity:0; pointer-events:none; z-index:-1;';
+                offscreenHost.id = 'seraj-pdf-offscreen-host';
+                offscreenHost.style.cssText = 'position:fixed; top:0; left:0; right:auto; direction:ltr; width:733px; overflow:visible; opacity:0; pointer-events:none; z-index:-9999;';
                 let cloneSheet = previewSheet.cloneNode(true);
                 cloneSheet.removeAttribute('id');
-                cloneSheet.style.cssText = 'width:794px; max-width:none; background:#ffffff; color:#000000; padding:22px; transform:none;';
+                cloneSheet.classList.add('seraj-pdf-export-sheet');
+                cloneSheet.style.cssText = 'width:733px; max-width:733px; min-width:733px; box-sizing:border-box; direction:rtl; background:#ffffff; color:#000000; padding:18px; margin:0; transform:none; opacity:1; visibility:visible;';
                 offscreenHost.appendChild(cloneSheet);
                 document.body.appendChild(offscreenHost);
 
@@ -1553,9 +2167,72 @@ window.Utils = {
                         useCORS: true,
                         logging: false,
                         backgroundColor: '#ffffff',
+                        x: 0,
+                        y: 0,
                         scrollX: 0,
                         scrollY: 0,
-                        windowWidth: 794
+                        width: PDF_INNER_WIDTH,
+                        windowWidth: PDF_INNER_WIDTH,
+                        onclone: (clonedDoc) => {
+                            try {
+                                if (clonedDoc && clonedDoc.documentElement) {
+                                    clonedDoc.documentElement.scrollTop = 0;
+                                    clonedDoc.documentElement.scrollLeft = 0;
+                                }
+                                if (clonedDoc && clonedDoc.body) {
+                                    clonedDoc.body.scrollTop = 0;
+                                    clonedDoc.body.scrollLeft = 0;
+                                }
+                                const overlays = clonedDoc.querySelectorAll('.html2pdf__overlay');
+                                overlays.forEach((ov) => {
+                                    ov.style.setProperty('position', 'fixed', 'important');
+                                    ov.style.setProperty('top', '0', 'important');
+                                    ov.style.setProperty('left', '0', 'important');
+                                    ov.style.setProperty('right', 'auto', 'important');
+                                    ov.style.setProperty('margin', '0', 'important');
+                                    ov.style.setProperty('direction', 'ltr', 'important');
+                                    ov.style.setProperty('width', '733px', 'important');
+                                    ov.style.setProperty('overflow', 'visible', 'important');
+                                    ov.style.setProperty('opacity', '1', 'important');
+                                    ov.style.setProperty('visibility', 'visible', 'important');
+                                });
+                                const containers = clonedDoc.querySelectorAll('.html2pdf__container');
+                                containers.forEach((ct) => {
+                                    ct.style.setProperty('position', 'absolute', 'important');
+                                    ct.style.setProperty('top', '0', 'important');
+                                    ct.style.setProperty('left', '0', 'important');
+                                    ct.style.setProperty('right', 'auto', 'important');
+                                    ct.style.setProperty('margin', '0', 'important');
+                                    ct.style.setProperty('padding', '0', 'important');
+                                    ct.style.setProperty('direction', 'ltr', 'important');
+                                    ct.style.setProperty('width', '733px', 'important');
+                                    ct.style.setProperty('max-width', '733px', 'important');
+                                    ct.style.setProperty('overflow', 'visible', 'important');
+                                    ct.style.setProperty('opacity', '1', 'important');
+                                    ct.style.setProperty('visibility', 'visible', 'important');
+                                });
+                                const targetSheets = containers.length > 0
+                                    ? clonedDoc.querySelectorAll('.html2pdf__container .seraj-pdf-paper-sheet, .html2pdf__container .seraj-pdf-export-sheet')
+                                    : clonedDoc.querySelectorAll('.seraj-pdf-export-sheet');
+                                targetSheets.forEach((sh) => {
+                                    sh.style.setProperty('direction', 'rtl', 'important');
+                                    sh.style.setProperty('width', '733px', 'important');
+                                    sh.style.setProperty('max-width', '733px', 'important');
+                                    sh.style.setProperty('min-width', '733px', 'important');
+                                    sh.style.setProperty('box-sizing', 'border-box', 'important');
+                                    sh.style.setProperty('margin', '0', 'important');
+                                    sh.style.setProperty('transform', 'none', 'important');
+                                    sh.style.setProperty('opacity', '1', 'important');
+                                    sh.style.setProperty('visibility', 'visible', 'important');
+                                    let parentEl = sh.parentElement;
+                                    while (parentEl && parentEl !== clonedDoc.body) {
+                                        parentEl.style.setProperty('opacity', '1', 'important');
+                                        parentEl.style.setProperty('visibility', 'visible', 'important');
+                                        parentEl = parentEl.parentElement;
+                                    }
+                                });
+                            } catch (cloneErr) {}
+                        }
                     },
                     jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait' },
                     pagebreak: { mode: ['avoid-all', 'css', 'legacy'] }
@@ -1823,10 +2500,12 @@ window.SerajAlert = function(message, type = 'info', callback = null) {
         let borderColor = type === 'error' ? 'var(--accent-red, #ff1a40)' : (type === 'success' ? 'var(--accent-green, #00ff66)' : 'var(--neon-border, #3b82f6)');
         box.style.cssText = `background:var(--card-bg, #0f172a); padding:26px; border-radius:16px; border:2px solid ${borderColor}; color:var(--text-main, #ffffff); text-align:center; min-width:300px; max-width:88%; box-shadow:0 0 25px rgba(0,0,0,0.85);`;
 
+        let isLightMode = document.documentElement.classList.contains('seraj-light-theme');
+        let okTxtColor = (!isLightMode && type === 'success') ? '#000000' : '#ffffff';
         box.innerHTML = `
             <h3 style="margin-top:0; color:${borderColor};">${type === 'error' ? '⚠️ تنبيه هام' : '✅ رسالة النظام'}</h3>
             <p style="font-size:17px; margin:18px 0; line-height:1.6; white-space:pre-line;">${window.Utils.sanitizeHTML(String(message))}</p>
-            <button type="button" id="alert-ok-btn" style="background:${borderColor}; color:#000; border:none; padding:10px 30px; font-weight:bold; border-radius:10px; cursor:pointer; font-size:16px;">موافق</button>
+            <button type="button" id="alert-ok-btn" style="background:${borderColor}; color:${okTxtColor}; border:none; padding:10px 30px; font-weight:bold; border-radius:10px; cursor:pointer; font-size:16px;">موافق</button>
         `;
 
         modal.appendChild(box);
@@ -1865,8 +2544,8 @@ window.SerajConfirm = function(message, callback = null) {
             <h3 style="margin-top:0; color:${warnColor};">❓ تأكيد إجراء</h3>
             <p style="font-size:17px; margin:18px 0; line-height:1.6; white-space:pre-line;">${window.Utils.sanitizeHTML(String(message))}</p>
             <div style="display:flex; justify-content:center; gap:14px;">
-                <button type="button" id="confirm-yes-btn" style="background:var(--accent-green, #00ff66); color:#000; border:none; padding:10px 24px; font-weight:bold; border-radius:10px; cursor:pointer; font-size:15px;">نعم، متأكد</button>
-                <button type="button" id="confirm-no-btn" style="background:var(--accent-red, #ff1a40); color:#fff; border:none; padding:10px 24px; font-weight:bold; border-radius:10px; cursor:pointer; font-size:15px;">إلغاء</button>
+                <button type="button" id="confirm-yes-btn" style="background:var(--btn-save-bg, #052e16); color:var(--btn-save-text, #ffffff); border:2px solid var(--btn-save-border, #00ff66); padding:10px 24px; font-weight:bold; border-radius:10px; cursor:pointer; font-size:15px;">نعم، متأكد</button>
+                <button type="button" id="confirm-no-btn" style="background:var(--btn-cancel-bg, #3b0a14); color:var(--btn-cancel-text, #ffffff); border:2px solid var(--btn-cancel-border, #ff1a40); padding:10px 24px; font-weight:bold; border-radius:10px; cursor:pointer; font-size:15px;">إلغاء</button>
             </div>
         `;
 
@@ -2388,7 +3067,7 @@ window.SerajAuth = {
         currentStoreId = demoStoreId;
         this._purgeOfflineCloudResidue();
         if (!localStorage.getItem('seraj_store_name')) {
-            _internalSetItem('seraj_store_name', 'متجر تجريبي (Demo)');
+            _internalSetItem('seraj_store_name', 'Cashier.AI (تجريبي)');
         }
         cloudReady = false;
         this.applyRoleGuards();
@@ -2420,13 +3099,12 @@ window.SerajAuth = {
             'profit_summary',
             'profit_margin',
             'view_purchase_prices',
+            'view_purchases',
             'view_inventory_cost',
             'inventory_detailed',
             'create_purchase',
             'edit_purchase_invoice',
             'cancel_purchase_invoice',
-            'edit_sales_invoice',
-            'cancel_sales_invoice',
             'delete_product',
             'add_product',
             'edit_product',
@@ -2438,16 +3116,9 @@ window.SerajAuth = {
             'factory_reset',
             'wipe_store',
             'restore_backup',
-            'delete_treasury_move',
-            'reverse_treasury_move',
-            'view_vault_balances',
-            'treasury_direct_move',
-            'view_treasury_movements',
             'ai_financial_queries',
             'manage_devices',
-            'manage_users',
-            'manage_voice_config',
-            'manage_store_settings'
+            'manage_users'
         ]);
         return !cashierForbidden.has(String(permissionKey || '').toLowerCase());
     },
@@ -2468,10 +3139,35 @@ window.SerajAuth = {
             document.head.appendChild(st);
         }
 
+        // فحص حالة الاشتراك السحابي المحفوظة محلياً (معزول تماماً عن offline_single و demo)
+        if (!this.isOfflineSinglePlan() && !this.isDemoPlan() && sess.storeId) {
+            let storedStatus = (localStorage.getItem('seraj_store_status') || '').toLowerCase();
+            if (storedStatus && storedStatus !== 'active') {
+                this.enforceSubscriptionBlock('suspended', '⛔ تم إيقاف الاشتراك — يرجى التواصل مع الإدارة.');
+                return false;
+            }
+            if (sess.expiryTs > 0 && getServerNow() > sess.expiryTs) {
+                this.enforceSubscriptionBlock('expired', '⛔ انتهت صلاحية الاشتراك — يرجى التواصل مع الإدارة للتجديد.');
+                return false;
+            }
+        }
+
         if (sess.role === 'owner') return true;
 
         let path = (window.location.pathname || '').toLowerCase();
-        let blockedPages = ['profit_detailed.html', 'profit_summary.html', 'profit_margin.html', 'inventory_detailed.html', 'purchases.html'];
+        let blockedPages = [
+            'profit_detailed.html',
+            'profit_summary.html',
+            'profit_margin.html',
+            'inventory_detailed.html',
+            'purchases.html',
+            'purchases_history.html',
+            'purchases_detailed.html',
+            'purchases_summary.html',
+            'purchases_unpaid.html',
+            'supplier_products.html',
+            'supplier_invoices.html'
+        ];
         if (blockedPages.some(p => path.endsWith(p))) {
             if (document.body) document.body.style.visibility = 'hidden';
             window.SerajAlert('⛔ هذه الشاشة مخصصة لصاحب المحل (المالك) فقط.', 'error', () => {
@@ -2662,13 +3358,175 @@ window.SerajAuth = {
         }
     },
 
-    // تسجيل دخول سحابي بـ Firebase Authentication
+    _isEnforcingBlock: false,
+
+    _isPermissionDeniedError: function(err) {
+        if (!err) return false;
+        let code = String(err.code || '').toUpperCase();
+        let msg = String(err.message || err || '').toLowerCase();
+        return code.includes('PERMISSION_DENIED') || msg.includes('permission_denied') || msg.includes('permission denied');
+    },
+
+    _evaluateCloudMeta: function(meta) {
+        if (!meta || typeof meta !== 'object') {
+            return { ok: false, reason: 'missing_meta', message: '⛔ اشتراك هذا المحل غير مفعل أو تم حذفه — يرجى التواصل مع الإدارة.' };
+        }
+        let planVal = String(meta.plan || '').toLowerCase();
+        if (planVal === 'offline_single') {
+            return { ok: false, reason: 'offline_plan', message: '⛔ هذا المحل مخصص لباقة الأوفلاين (جهاز واحد) — يرجى التفعيل عبر تبويب باقة أوفلاين.' };
+        }
+        let statusVal = String(meta.status || '').toLowerCase();
+        if (statusVal !== 'active') {
+            return { ok: false, reason: 'suspended', message: '⛔ تم إيقاف الاشتراك — يرجى التواصل مع الإدارة.' };
+        }
+        let expTs = Number(meta.expiry_ts || 0);
+        if (expTs > 0 && getServerNow() > expTs) {
+            return { ok: false, reason: 'expired', message: '⛔ انتهت صلاحية الاشتراك — يرجى التواصل مع الإدارة للتجديد.' };
+        }
+        let maxDevs = parseInt(meta.max_devices, 10) || 5;
+        let devicesMap = (meta.devices && typeof meta.devices === 'object') ? meta.devices : {};
+        if (!devicesMap[myDeviceId] && Object.keys(devicesMap).length >= maxDevs) {
+            return { ok: false, reason: 'device_limit', message: `⛔ تم الوصول للحد الأقصى للأجهزة المسموح بها في باقتك (${maxDevs} أجهزة) — يرجى إزالة جهاز قديم أو التواصل مع الإدارة.` };
+        }
+        return { ok: true, meta: meta };
+    },
+
+    verifyCloudStoreMeta: async function(storeId, options = {}) {
+        let isLoginCheck = Boolean(options && options.isLoginCheck);
+        if (!isLoginCheck && (this.isOfflineSinglePlan() || this.isDemoPlan())) {
+            return { ok: true, skipped: true };
+        }
+        let cleanStoreId = String(storeId || '').trim().replace(/[.#$\[\]\/\\]/g, '_');
+        if (!cleanStoreId || cleanStoreId.toLowerCase() === 'demostore') {
+            return { ok: false, reason: 'invalid_store', message: '⛔ هذا الحساب غير مربوط بمحل مفعل — يرجى التواصل مع الإدارة.' };
+        }
+        if (!navigator.onLine) {
+            return isLoginCheck
+                ? { ok: false, reason: 'offline', message: '⚠️ يجب الاتصال بالإنترنت للتحقق من الاشتراك وتسجيل الدخول.' }
+                : { ok: true, networkError: true };
+        }
+        try {
+            await ensureFirebaseSDKLoaded();
+            if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
+            let rtdb = firebase.database();
+            try { rtdb.goOnline(); } catch (e) {}
+            if (_serverTimeOffset === 0) {
+                await new Promise((resolve) => {
+                    let done = false;
+                    const finish = () => { if (!done) { done = true; resolve(); } };
+                    setTimeout(finish, 1200);
+                    rtdb.ref('.info/serverTimeOffset').once('value', (s) => {
+                        _serverTimeOffset = Number(s.val() || 0);
+                        finish();
+                    }, finish);
+                });
+            }
+            let metaRef = rtdb.ref(`${window.APP_BRAND_CONFIG.cloudRoot}/${cleanStoreId}/meta`);
+            let snap = await metaRef.once('value');
+            if (!snap || !snap.exists()) {
+                if (!navigator.onLine && !isLoginCheck) return { ok: true, networkError: true };
+                return { ok: false, reason: 'missing_meta', message: '⛔ اشتراك هذا المحل غير مفعل أو تم حذفه — يرجى التواصل مع الإدارة.' };
+            }
+            return this._evaluateCloudMeta(snap.val());
+        } catch (err) {
+            if (this._isPermissionDeniedError(err)) {
+                return { ok: false, reason: 'permission_denied', message: '⛔ تم إيقاف الاشتراك أو رفض صلاحية الوصول — يرجى التواصل مع الإدارة.' };
+            }
+            return isLoginCheck
+                ? { ok: false, reason: 'network_error', message: '⚠️ تعذر التحقق من حالة الاشتراك — تأكد من الاتصال بالإنترنت وحاول مرة أخرى.' }
+                : { ok: true, networkError: true };
+        }
+    },
+
+    _clearCloudSessionKeysOnly: function() {
+        cloudReady = false;
+        this._currentUser = null;
+        this._claims = null;
+        this._verifiedRole = null;
+        currentStoreId = '';
+        ['seraj_store_id', 'seraj_user_role', 'seraj_role_sig', 'seraj_auth_uid', 'seraj_plan', 'seraj_tier', 'seraj_expiry_ts', 'seraj_store_status', 'seraj_max_devices'].forEach(k => {
+            try { localStorage.removeItem(k); } catch (e) {}
+        });
+    },
+
+    enforceSubscriptionBlock: async function(reasonCode, message) {
+        // عزل صارم: لا يُطبّق الحظر السحابي مطلقاً على باقتي offline_single و demo
+        if (this.isOfflineSinglePlan() || this.isDemoPlan()) return false;
+        if (this._isEnforcingBlock) return false;
+        this._isEnforcingBlock = true;
+
+        let finalMsg = String(message || '⛔ تم إيقاف الاشتراك — يرجى التواصل مع الإدارة.');
+        try {
+            if (_liveMetaRef) {
+                try { _liveMetaRef.off(); } catch (e) {}
+                _liveMetaRef = null;
+            }
+            if (typeof firebase !== 'undefined' && firebase.auth) {
+                await firebase.auth().signOut().catch(() => {});
+            }
+        } catch (e) {}
+
+        this._clearCloudSessionKeysOnly();
+
+        if (_isEntryIndexPage) {
+            try {
+                if (document.body) document.body.classList.add('home-booting');
+                let loginScreen = document.getElementById('seraj-login-screen');
+                if (loginScreen) loginScreen.style.display = 'flex';
+                let errEl = document.getElementById('login-error');
+                if (errEl) {
+                    errEl.textContent = finalMsg;
+                    errEl.style.display = 'block';
+                }
+                if (typeof showCloudStatus === 'function') showCloudStatus(finalMsg);
+            } catch (e) {}
+            setTimeout(() => { this._isEnforcingBlock = false; }, 1000);
+            return true;
+        }
+
+        try {
+            sessionStorage.setItem('seraj_block_reason', finalMsg);
+            if (document.body) document.body.style.visibility = 'hidden';
+        } catch (e) {}
+        window.location.replace('index.html');
+        return true;
+    },
+
+    // تسجيل دخول سحابي بـ Firebase Authentication مع فحص إلزامي لـ meta قبل حفظ الجلسة
     signInWithEmail: async function(email, password) {
         await ensureFirebaseSDKLoaded();
         if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
+        try { firebase.database().goOnline(); } catch (e) {}
         let cred = await firebase.auth().signInWithEmailAndPassword(String(email).trim(), String(password));
+        let tokenResult = await cred.user.getIdTokenResult(true);
+        let rawClaims = tokenResult.claims || {};
+        let claimedStore = rawClaims.storeId ? String(rawClaims.storeId).trim().replace(/[.#$\[\]\/\\]/g, '_') : '';
+        if (!claimedStore || claimedStore.toLowerCase() === 'demostore') {
+            await firebase.auth().signOut().catch(() => {});
+            this._clearCloudSessionKeysOnly();
+            let e = new Error('❌ هذا الحساب غير مربوط بمحل مفعل (storeId مفقود).');
+            e.isSubscriptionError = true;
+            throw e;
+        }
+
+        let metaCheck = await this.verifyCloudStoreMeta(claimedStore, { isLoginCheck: true });
+        if (!metaCheck.ok) {
+            await firebase.auth().signOut().catch(() => {});
+            this._clearCloudSessionKeysOnly();
+            let e = new Error(metaCheck.message || '⛔ تم إيقاف الاشتراك — يرجى التواصل مع الإدارة.');
+            e.isSubscriptionError = true;
+            e.reason = metaCheck.reason;
+            throw e;
+        }
+
+        let meta = metaCheck.meta || {};
+        _internalSetItem('seraj_store_status', 'active');
+        if (meta.plan) _internalSetItem('seraj_plan', String(meta.plan).toLowerCase());
+        if (meta.max_devices) _internalSetItem('seraj_max_devices', String(meta.max_devices));
+        if (meta.expiry_ts !== undefined) _internalSetItem('seraj_expiry_ts', String(meta.expiry_ts || 0));
+
         let claims = await this.syncAuthClaims(cred.user);
-        return { user: cred.user, claims };
+        return { user: cred.user, claims, meta };
     },
 
     signOut: async function() {
@@ -2676,21 +3534,15 @@ window.SerajAuth = {
             return await window.SerajDemo.exitAndWipeDemo();
         }
         try {
+            if (_liveMetaRef) {
+                try { _liveMetaRef.off(); } catch (e) {}
+                _liveMetaRef = null;
+            }
             if (typeof firebase !== 'undefined' && firebase.auth) {
                 await firebase.auth().signOut();
             }
         } catch (e) {}
-        cloudReady = false;
-        this._currentUser = null;
-        this._claims = null;
-        this._verifiedRole = null;
-        localStorage.removeItem('seraj_store_id');
-        localStorage.removeItem('seraj_user_role');
-        localStorage.removeItem('seraj_role_sig');
-        localStorage.removeItem('seraj_auth_uid');
-        localStorage.removeItem('seraj_plan');
-        localStorage.removeItem('seraj_tier');
-        localStorage.removeItem('seraj_expiry_ts');
+        this._clearCloudSessionKeysOnly();
         window.location.replace('index.html');
     }
 };
@@ -2701,7 +3553,7 @@ window.SerajAuth = {
 window.SerajDemo = {
     LIMIT: 5,
     WHATSAPP_NUMBER: '201114477240',
-    WHATSAPP_MSG: 'مرحباً، جربت النسخة التجريبية من البرنامج وأرغب في تفعيل النسخة الكاملة',
+    WHATSAPP_MSG: 'مرحباً، جربت النسخة التجريبية من برنامج Cashier.AI وأرغب في تفعيل النسخة الكاملة',
 
     isActive: function() {
         return Boolean(window.SerajAuth && typeof window.SerajAuth.isDemoPlan === 'function' && window.SerajAuth.isDemoPlan());
@@ -3065,6 +3917,7 @@ function enqueueOutboxOp(colName, itemId, opType = 'upsert', payload = null, imm
     if (!colName || itemId === undefined || itemId === null || itemId === '') return;
 
     let cleanCol = String(colName).replace(/^seraj_/, '');
+    if (cleanCol === 'purchase_invoices' && window.SerajAuth && window.SerajAuth.isCashier()) return;
     let safeKey = String(itemId).replace(/[.#$\[\]\/\\]/g, '_');
     let outbox = _getOutbox();
     let now = getServerNow();
@@ -3144,6 +3997,8 @@ function flushOutboxQueue() {
             if (!cloudReady || !navigator.onLine || !window.dbCloud) return false;
             let storeRef = _getStoreCloudRef();
             if (!storeRef) return false;
+            let syncedFinancialInSession = false;
+            const _isFinancialCol = (c) => c === 'treasury_moves' || c === 'sales_invoices' || c === 'purchase_invoices';
 
             while (true) {
                 let outbox = _getOutbox();
@@ -3192,6 +4047,7 @@ function flushOutboxQueue() {
                     await storeRef.update(updatesObj);
                     validEntries.forEach(({ entry }) => {
                         sentSigMap.set(`${entry.col}|${entry.key}`, entry.seq);
+                        if (_isFinancialCol(entry.col)) syncedFinancialInSession = true;
                     });
                 } catch (batchErr) {
                     if (!navigator.onLine) throw batchErr;
@@ -3204,6 +4060,7 @@ function flushOutboxQueue() {
                             if (val === null) await storeRef.child(path).remove();
                             else await storeRef.child(path).set(val);
                             sentSigMap.set(sigKey, entry.seq);
+                            if (_isFinancialCol(entry.col)) syncedFinancialInSession = true;
                         } catch (itemErr) {
                             let errCode = String(itemErr && itemErr.code || '').toUpperCase();
                             let errMsg = String(itemErr && itemErr.message || itemErr || '');
@@ -3242,6 +4099,9 @@ function flushOutboxQueue() {
                 if (shouldBreakLoop) break;
 
                 if (remaining.length === 0) {
+                    if (syncedFinancialInSession && window.DB && typeof window.DB.recalculateVaultBalances === 'function') {
+                        window.DB.recalculateVaultBalances(true, true);
+                    }
                     showCloudStatus('✅ اكتملت المزامنة السحابية بنجاح');
                     break;
                 }
@@ -3263,6 +4123,7 @@ function flushOutboxQueue() {
 // =========================================================================
 let localCollectionsCache = {};
 let renderTimers = {};
+let _pendingSyncMaxTs = {};
 let _dirtySaveTimers = {};
 let _dirtySaveFlushers = {};
 
@@ -3276,6 +4137,15 @@ function _flushAllDirtyTimersSync() {
         delete _dirtySaveFlushers[col];
         if (typeof fn === 'function') {
             try { fn(); } catch (e) {}
+        }
+    });
+    Object.keys(renderTimers).forEach(col => {
+        if (renderTimers[col]) {
+            clearTimeout(renderTimers[col]);
+            delete renderTimers[col];
+            if (localCollectionsCache[col]) {
+                try { saveAndRenderLocal(col, localCollectionsCache[col]); } catch (e) {}
+            }
         }
     });
 }
@@ -3332,24 +4202,49 @@ function saveArrayToQueueSafely(colName, newArray) {
     if (window.SerajAuth.isOfflineSinglePlan()) {
         return;
     }
+    if (cleanCol === 'purchase_invoices' && window.SerajAuth && window.SerajAuth.isCashier()) {
+        return;
+    }
 
     if (_dirtySaveTimers[cleanCol]) clearTimeout(_dirtySaveTimers[cleanCol]);
     const _runDirtyDiff = () => {
         delete _dirtySaveFlushers[cleanCol];
         delete _dirtySaveTimers[cleanCol];
         try {
-            let rawOldCache = localStorage.getItem('seraj_cloud_cache_' + cleanCol);
-            if (!rawOldCache) {
+            const mergeBatchIntoOutbox = (itemsToQueue) => {
+                if (!Array.isArray(itemsToQueue) || itemsToQueue.length === 0) return;
                 let outbox = _getOutbox();
                 let now = getServerNow();
-                newArray.forEach(item => {
-                    if (!item || item.id === undefined || item.id === null) return;
+                let outboxMap = new Map();
+                for (let i = 0; i < outbox.length; i++) {
+                    let e = outbox[i];
+                    if (e && e.col && e.key) {
+                        outboxMap.set(`${e.col}|${e.key}`, e);
+                    }
+                }
+                for (let i = 0; i < itemsToQueue.length; i++) {
+                    let item = itemsToQueue[i];
+                    if (!item || item.id === undefined || item.id === null) continue;
                     let key = _getDocCloudKey(item);
                     if (!item._lastModified) item._lastModified = now;
-                    outbox = outbox.filter(e => !(e.col === cleanCol && e.key === key));
-                    outbox.push({ seq: now + Math.random(), col: cleanCol, key, op: 'upsert', data: item, ts: now });
-                });
-                _saveOutbox(outbox);
+                    let mapKey = `${cleanCol}|${key}`;
+                    outboxMap.delete(mapKey);
+                    outboxMap.set(mapKey, {
+                        seq: _nextOutboxSeq(),
+                        col: cleanCol,
+                        key: key,
+                        op: 'upsert',
+                        data: item,
+                        retries: 0,
+                        ts: now
+                    });
+                }
+                _saveOutbox(Array.from(outboxMap.values()));
+            };
+
+            let rawOldCache = localStorage.getItem('seraj_cloud_cache_' + cleanCol);
+            if (!rawOldCache) {
+                mergeBatchIntoOutbox(newArray);
                 _internalSetItem('seraj_cloud_cache_' + cleanCol, JSON.stringify(newArray));
                 scheduleSyncQueue(1000);
                 return;
@@ -3372,14 +4267,7 @@ function saveArrayToQueueSafely(colName, newArray) {
             });
 
             if (changedItems.length > 0) {
-                let outbox = _getOutbox();
-                let now = getServerNow();
-                changedItems.forEach(item => {
-                    let key = _getDocCloudKey(item);
-                    outbox = outbox.filter(e => !(e.col === cleanCol && e.key === key));
-                    outbox.push({ seq: now + Math.random(), col: cleanCol, key, op: 'upsert', data: item, ts: now });
-                });
-                _saveOutbox(outbox);
+                mergeBatchIntoOutbox(changedItems);
                 scheduleSyncQueue(1000);
             }
 
@@ -3431,49 +4319,57 @@ function startSmartRadars() {
         }
     });
 
-    // 2. التزامن التفاضلي (Delta Sync) لكل مجموعة
+    // 2. التزامن التفاضلي (Delta Sync) لكل مجموعة (هامش أمان 60 ثانية + تثبيت المؤشر بعد الحفظ الفعلي فقط)
     SYNCED_COLLECTIONS.forEach(col => {
         let lastTs = parseInt(localStorage.getItem('seraj_last_sync_ts_' + col) || '0', 10) || 0;
         let baseRef = storeRef.child(col);
         baseRef.off();
 
         let queryRef = lastTs > 0
-            ? baseRef.orderByChild('_lastModified').startAt(Math.max(0, lastTs - 5000))
+            ? baseRef.orderByChild('_lastModified').startAt(Math.max(0, lastTs - 60000))
             : baseRef;
 
         const onIncoming = (snap) => {
             let val = snap.val();
             if (!val || typeof val !== 'object') return;
             let mod = Number(val._lastModified || 0);
-            if (mod > 0) {
-                let prevMax = parseInt(localStorage.getItem('seraj_last_sync_ts_' + col) || '0', 10) || 0;
-                if (mod > prevMax) _internalSetItem('seraj_last_sync_ts_' + col, String(mod));
+            if (mod > 0 && mod > (_pendingSyncMaxTs[col] || 0)) {
+                _pendingSyncMaxTs[col] = mod;
             }
             updateLocalSingleItem(col, val);
         };
 
-        queryRef.on('child_added', onIncoming);
-        queryRef.on('child_changed', onIncoming);
+        const onRadarError = (err) => {
+            if (window.SerajAuth && window.SerajAuth._isPermissionDeniedError(err)) {
+                window.SerajAuth.enforceSubscriptionBlock('permission_denied', '⛔ تم إيقاف الاشتراك — يرجى التواصل مع الإدارة.');
+            }
+        };
+        queryRef.on('child_added', onIncoming, onRadarError);
+        queryRef.on('child_changed', onIncoming, onRadarError);
         baseRef.on('child_removed', (snap) => {
             if (col === 'treasury_moves') return; // حماية كاميرا الخزينة
             removeLocalSingleItem(col, snap.key);
-        });
+        }, onRadarError);
     });
 
-    // 3. رادار أرصدة الخزائن
+    // 3. رادار أرصدة الخزائن + حارس التطابق الذكي (45 بايت فقط)
     let vaultsRef = storeRef.child('vaults_v2');
     vaultsRef.off();
     vaultsRef.on('value', (snapshot) => {
         if (!snapshot.exists()) return;
-        let incomingStr = JSON.stringify(snapshot.val());
-        if (incomingStr === localStorage.getItem('seraj_vaults_v2')) return;
-        _internalSetItem('seraj_vaults_v2', incomingStr);
-        emitSerajUpdate('vaults_v2', 'cloud');
-        if (typeof updateTreasuryUI === 'function' && window.DB && !window.DB._isSavingVaults) {
-            window.DB._isSavingVaults = true;
-            try { updateTreasuryUI(); } catch (e) {}
-            setTimeout(() => { window.DB._isSavingVaults = false; }, 200);
+        let cloudVaults = snapshot.val() || {};
+        _latestCloudVaultsSnap = cloudVaults;
+        let incomingStr = JSON.stringify(cloudVaults);
+        if (incomingStr !== localStorage.getItem('seraj_vaults_v2')) {
+            _internalSetItem('seraj_vaults_v2', incomingStr);
+            emitSerajUpdate('vaults_v2', 'cloud');
+            if (typeof updateTreasuryUI === 'function' && window.DB && !window.DB._isSavingVaults) {
+                window.DB._isSavingVaults = true;
+                try { updateTreasuryUI(); } catch (e) {}
+                setTimeout(() => { window.DB._isSavingVaults = false; }, 200);
+            }
         }
+        _scheduleVaultMismatchCheck(cloudVaults);
     });
 
     // 4. رادار عدادات الفواتير
@@ -3520,7 +4416,7 @@ function startSmartRadars() {
 async function initCloud() {
     await window.SerajMegaDB.ready;
     currentStoreId = getActiveStoreId();
-    window.SerajAuth.applyRoleGuards();
+    if (window.SerajAuth.applyRoleGuards() === false) return;
 
     // 0. وضع النسخة التجريبية المجانية (Demo Mode — أوفلاين 100% و0 استهلاك سحابة)
     if (window.SerajAuth.isDemoPlan()) {
@@ -3641,51 +4537,79 @@ async function initCloud() {
         let storeRef = _getStoreCloudRef();
         if (!storeRef) return;
 
-        // فحص بيانات الاشتراك (expiry_ts بتوقيت السيرفر + max_devices)
-        let metaSnap = await storeRef.child('meta').once('value').catch(() => null);
-        if (metaSnap && metaSnap.exists()) {
-            let meta = metaSnap.val() || {};
-            let serverNow = getServerNow();
-
-            if (meta.plan) _internalSetItem('seraj_plan', String(meta.plan).toLowerCase());
-            if (meta.max_devices) _internalSetItem('seraj_max_devices', String(meta.max_devices));
-            if (meta.expiry_ts) _internalSetItem('seraj_expiry_ts', String(meta.expiry_ts));
-
-            // التحقق من انتهاء الاشتراك بتوقيت السيرفر
-            if (meta.expiry_ts && Number(meta.expiry_ts) > 0 && serverNow > Number(meta.expiry_ts)) {
-                cloudReady = false;
-                showCloudStatus('⛔ انتهت صلاحية الاشتراك السحابي');
-                window.SerajAlert('⛔ انتهت صلاحية الاشتراك لهذا المحل. يرجى التواصل مع الدعم الفني للتجديد (بياناتك المحلية ما زالت محفوظة بأمان).', 'error');
-                window.dispatchEvent(new CustomEvent('seraj:cloudReady', { detail: { mode: 'expired', storeId: currentStoreId } }));
-                return;
-            }
-
-            // التحقق من حد الأجهزة المسموح بها (max_devices)
-            let maxDevs = parseInt(meta.max_devices, 10) || 5;
-            let devicesMap = (meta.devices && typeof meta.devices === 'object') ? meta.devices : {};
-            let registeredIds = Object.keys(devicesMap);
-            if (!devicesMap[myDeviceId] && registeredIds.length >= maxDevs) {
-                cloudReady = false;
-                window.SerajAlert(`⛔ تم الوصول للحد الأقصى للأجهزة المسموح بها في باقتك (${maxDevs} أجهزة). يرجى إزالة جهاز قديم أو الترقية.`, 'error');
-                window.dispatchEvent(new CustomEvent('seraj:cloudReady', { detail: { mode: 'device_limit', storeId: currentStoreId } }));
-                return;
-            }
-
-            // تسجيل/تحديث بصمة هذا الجهاز
-            storeRef.child(`meta/devices/${myDeviceId}`).set({
-                deviceId: myDeviceId,
-                name: myDeviceName,
-                prefix: myDevicePrefix,
-                role: window.SerajAuth.getSession().role,
-                lastSeen: serverNow
-            }).catch(() => {});
+        // فحص صارم لحالة الاشتراك (status / expiry_ts / max_devices / PERMISSION_DENIED)
+        let metaCheck = await window.SerajAuth.verifyCloudStoreMeta(currentStoreId, { isLoginCheck: false });
+        if (metaCheck.networkError) {
+            cloudReady = false;
+            showCloudStatus('📴 تعذر الاتصال مؤقتاً بالسحابة (تعمل محلياً)');
+            window.dispatchEvent(new CustomEvent('seraj:cloudReady', { detail: { mode: 'offline', storeId: currentStoreId } }));
+            return;
         }
+        if (!metaCheck.ok) {
+            cloudReady = false;
+            if (metaCheck.reason === 'suspended' || metaCheck.reason === 'permission_denied' || metaCheck.reason === 'missing_meta') {
+                _internalSetItem('seraj_store_status', 'suspended');
+            }
+            window.dispatchEvent(new CustomEvent('seraj:cloudReady', { detail: { mode: metaCheck.reason || 'blocked', storeId: currentStoreId } }));
+            await window.SerajAuth.enforceSubscriptionBlock(metaCheck.reason, metaCheck.message);
+            return;
+        }
+
+        let meta = metaCheck.meta || {};
+        let serverNow = getServerNow();
+        _internalSetItem('seraj_store_status', 'active');
+        if (meta.plan) _internalSetItem('seraj_plan', String(meta.plan).toLowerCase());
+        if (meta.max_devices) _internalSetItem('seraj_max_devices', String(meta.max_devices));
+        if (meta.expiry_ts !== undefined) _internalSetItem('seraj_expiry_ts', String(meta.expiry_ts || 0));
+
+        // تسجيل/تحديث بصمة هذا الجهاز
+        storeRef.child(`meta/devices/${myDeviceId}`).set({
+            deviceId: myDeviceId,
+            name: myDeviceName,
+            prefix: myDevicePrefix,
+            role: window.SerajAuth.getSession().role,
+            lastSeen: serverNow
+        }).catch(() => {});
+
+        // مستمع حي فوري على عقدة meta لطرد المتجر لحظياً عند الإيقاف أو الانتهاء دون التأثر بانقطاع الشبكة
+        if (_liveMetaRef) { try { _liveMetaRef.off(); } catch (e) {} }
+        _liveMetaRef = storeRef.child('meta');
+        _liveMetaRef.on('value', (liveSnap) => {
+            if (window.SerajAuth.isOfflineSinglePlan() || window.SerajAuth.isDemoPlan()) return;
+            if (!liveSnap || !liveSnap.exists()) {
+                if (navigator.onLine) {
+                    _internalSetItem('seraj_store_status', 'suspended');
+                    window.SerajAuth.enforceSubscriptionBlock('missing_meta', '⛔ اشتراك هذا المحل غير مفعل أو تم حذفه — يرجى التواصل مع الإدارة.');
+                }
+                return;
+            }
+            let liveMeta = liveSnap.val() || {};
+            let evalRes = window.SerajAuth._evaluateCloudMeta(liveMeta);
+            if (!evalRes.ok) {
+                _internalSetItem('seraj_store_status', String(liveMeta.status || 'suspended').toLowerCase());
+                window.SerajAuth.enforceSubscriptionBlock(evalRes.reason, evalRes.message);
+                return;
+            }
+            _internalSetItem('seraj_store_status', 'active');
+            if (liveMeta.plan) _internalSetItem('seraj_plan', String(liveMeta.plan).toLowerCase());
+            if (liveMeta.max_devices) _internalSetItem('seraj_max_devices', String(liveMeta.max_devices));
+            if (liveMeta.expiry_ts !== undefined) _internalSetItem('seraj_expiry_ts', String(liveMeta.expiry_ts || 0));
+        }, (liveErr) => {
+            if (window.SerajAuth._isPermissionDeniedError(liveErr)) {
+                _internalSetItem('seraj_store_status', 'suspended');
+                window.SerajAuth.enforceSubscriptionBlock('permission_denied', '⛔ تم إيقاف الاشتراك — يرجى التواصل مع الإدارة.');
+            }
+        });
 
         cloudReady = true;
         showCloudStatus('⚡ متصل بالسحابة: ' + currentStoreId);
         startSmartRadars();
         startScheduledSyncTimer();
         scheduleSyncQueue(4000);
+
+        setTimeout(() => {
+            _runFullParityCheck({ force: false, reason: 'session_init' }).catch(() => {});
+        }, 2500);
 
         if (typeof checkAndRunAutoCloudBackup === 'function') {
             setTimeout(() => checkAndRunAutoCloudBackup(), 6000);
@@ -3704,6 +4628,10 @@ async function initCloud() {
     } catch (err) {
         console.error('initCloud Error:', err);
         cloudReady = false;
+        if (window.SerajAuth && window.SerajAuth._isPermissionDeniedError(err)) {
+            await window.SerajAuth.enforceSubscriptionBlock('permission_denied', '⛔ تم إيقاف الاشتراك أو رفض صلاحية الوصول — يرجى التواصل مع الإدارة.');
+            return;
+        }
         window.dispatchEvent(new CustomEvent('seraj:cloudReady', { detail: { mode: 'error', error: err.message } }));
     }
 }
@@ -3722,9 +4650,14 @@ window.addEventListener('online', () => {
 });
 
 document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && navigator.onLine && cloudReady && window.dbCloud && !window.SerajAuth.isOfflineSinglePlan()) {
+    if (document.visibilityState !== 'visible' || !navigator.onLine) return;
+    if (window.SerajAuth.isOfflineSinglePlan() || window.SerajAuth.isDemoPlan()) return;
+    if (!cloudReady && getActiveStoreId()) {
+        initCloud();
+    } else if (cloudReady && window.dbCloud) {
         try { window.dbCloud.goOnline(); } catch (e) {}
         scheduleSyncQueue(3000);
+        _runFullParityCheck({ force: false, reason: 'visibility' }).catch(() => {});
     }
 });
 
@@ -3847,6 +4780,194 @@ function removeLocalSingleItem(col, docKey) {
     renderTimers[col] = setTimeout(() => saveAndRenderLocal(col, localCollectionsCache[col]), 200);
 }
 
+let _isRunningParityCheck = false;
+let _latestCloudVaultsSnap = null;
+let _vaultMismatchTimer = null;
+const _PARITY_COOLDOWN_MS = 20 * 60 * 1000;
+const _VAULT_MISMATCH_THROTTLE_MS = 60 * 1000;
+
+function _isGhostTreasuryRecord(item) {
+    if (!item || typeof item !== 'object') return true;
+    let mId = String(item.id || '');
+    return Boolean(item._isInvoice === true || item._isMergedInvoice === true || mId.endsWith('_vouch') || mId.endsWith('_cash') || mId.endsWith('_inv_sale') || mId.endsWith('_inv_purch'));
+}
+
+function _scheduleVaultMismatchCheck(cloudVaults) {
+    if (!cloudVaults || typeof cloudVaults !== 'object') return;
+    if (_vaultMismatchTimer) clearTimeout(_vaultMismatchTimer);
+    _vaultMismatchTimer = setTimeout(() => {
+        _vaultMismatchTimer = null;
+        try {
+            if (!cloudReady || !navigator.onLine || window._isHydratingMegaDB) return;
+            if (window.SerajAuth.isOfflineSinglePlan() || window.SerajAuth.isDemoPlan()) return;
+            if (_getOutbox().length > 0) return;
+            if (!window.DB || typeof window.DB.recalculateVaultBalances !== 'function') return;
+            let target = _latestCloudVaultsSnap || cloudVaults;
+            let localCalc = window.DB.recalculateVaultBalances(false);
+            let r2 = window.Utils.round2;
+            let hasDiff = (
+                Math.abs(r2(localCalc.main) - r2(target.main)) >= 0.01 ||
+                Math.abs(r2(localCalc.insta) - r2(target.insta)) >= 0.01 ||
+                Math.abs(r2(localCalc.wallet) - r2(target.wallet)) >= 0.01
+            );
+            if (hasDiff) {
+                _runFullParityCheck({
+                    collections: ['treasury_moves', 'customer_vouchers', 'supplier_vouchers', 'sales_invoices', 'purchase_invoices'],
+                    force: true,
+                    reason: 'vaults_mismatch'
+                }).catch(() => {});
+            }
+        } catch (e) {}
+    }, 2500);
+}
+
+async function _runFullParityCheck(options = {}) {
+    if (_isRunningParityCheck) return false;
+    _isRunningParityCheck = true;
+    try {
+        if (!cloudReady || !navigator.onLine || !window.dbCloud) return false;
+        if (window.SerajAuth.isOfflineSinglePlan() || window.SerajAuth.isDemoPlan()) return false;
+        let storeId = getActiveStoreId();
+        if (!storeId) return false;
+
+        let force = Boolean(options && options.force);
+        let nowTs = Date.now();
+        let sessionTsKey = 'seraj_full_parity_ts_' + storeId;
+        let vaultTsKey = 'seraj_vault_parity_ts_' + storeId;
+
+        try {
+            if (!force) {
+                let lastRun = parseInt(sessionStorage.getItem(sessionTsKey) || '0', 10) || 0;
+                if (lastRun > 0 && (nowTs - lastRun) < _PARITY_COOLDOWN_MS) return false;
+            } else {
+                let lastVaultRun = parseInt(sessionStorage.getItem(vaultTsKey) || '0', 10) || 0;
+                if (lastVaultRun > 0 && (nowTs - lastVaultRun) < _VAULT_MISMATCH_THROTTLE_MS) return false;
+                sessionStorage.setItem(vaultTsKey, String(nowTs));
+            }
+        } catch (e) {}
+
+        let user = (typeof firebase !== 'undefined' && firebase.auth) ? firebase.auth().currentUser : null;
+        if (!user || typeof user.getIdToken !== 'function') return false;
+        let idToken = await user.getIdToken(false);
+        if (!idToken) return false;
+
+        let storeRef = _getStoreCloudRef();
+        if (!storeRef) return false;
+
+        let baseDbUrl = String(firebaseConfig.databaseURL || '').replace(/\/+$/, '');
+        let targetCols = Array.isArray(options && options.collections) && options.collections.length > 0
+            ? options.collections
+            : SYNCED_COLLECTIONS;
+        let repairedCols = [];
+
+        for (let ci = 0; ci < targetCols.length; ci++) {
+            let col = targetCols[ci];
+            if (!col || !SYNCED_COLLECTIONS.includes(col)) continue;
+            if (_getOutbox().some(e => e && e.col === col)) continue;
+
+            let shallowUrl = `${baseDbUrl}/${window.APP_BRAND_CONFIG.cloudRoot}/${encodeURIComponent(storeId)}/${encodeURIComponent(col)}.json?shallow=true&auth=${encodeURIComponent(idToken)}`;
+            let controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+            let abortTimer = controller ? setTimeout(() => { try { controller.abort(); } catch (e) {} }, 6000) : null;
+            let resp = null;
+            try {
+                resp = await fetch(shallowUrl, controller ? { signal: controller.signal, cache: 'no-store' } : { cache: 'no-store' });
+            } catch (fetchErr) {
+                continue;
+            } finally {
+                if (abortTimer) clearTimeout(abortTimer);
+            }
+            if (!resp || !resp.ok) continue;
+
+            let shallowData = null;
+            try { shallowData = await resp.json(); } catch (e) { continue; }
+            if (!shallowData || typeof shallowData !== 'object') continue;
+
+            let cloudKeys = Object.keys(shallowData);
+            if (cloudKeys.length === 0) continue;
+
+            let localArr = safeParseJSON(localStorage.getItem('seraj_' + col), []);
+            let localKeySet = new Set();
+            localArr.forEach(item => {
+                if (!item) return;
+                let ck = _getDocCloudKey(item);
+                if (ck) localKeySet.add(ck);
+                if (item.id !== undefined && item.id !== null) localKeySet.add(String(item.id).replace(/[.#$\[\]\/\\]/g, '_'));
+            });
+
+            let missingKeys = [];
+            for (let ki = 0; ki < cloudKeys.length; ki++) {
+                if (!localKeySet.has(cloudKeys[ki])) missingKeys.push(cloudKeys[ki]);
+            }
+            if (missingKeys.length === 0) continue;
+            if (_getOutbox().some(e => e && e.col === col)) continue;
+
+            if (missingKeys.length <= 25) {
+                let fetchedItems = [];
+                let snaps = await Promise.all(missingKeys.map(k => storeRef.child(`${col}/${k}`).once('value').catch(() => null)));
+                snaps.forEach(s => {
+                    if (!s || !s.exists()) return;
+                    let val = s.val();
+                    if (!val || typeof val !== 'object') return;
+                    if (col === 'treasury_moves' && _isGhostTreasuryRecord(val)) return;
+                    if (col === 'smart_notes') val.id = String(val.id);
+                    fetchedItems.push(val);
+                });
+                if (fetchedItems.length > 0) {
+                    let mergedArr = Array.isArray(localCollectionsCache[col]) ? [...localCollectionsCache[col]] : [...localArr];
+                    let maxMod = 0;
+                    fetchedItems.forEach(item => {
+                        let m = Number(item._lastModified || 0);
+                        if (m > maxMod) maxMod = m;
+                        let dKey = _getDocCloudKey(item);
+                        let dId = String(item.id);
+                        let idx = dKey ? mergedArr.findIndex(x => x && x._cloudKey && String(x._cloudKey) === dKey) : -1;
+                        if (idx === -1) {
+                            idx = mergedArr.findIndex(x => x && String(x.id) === dId && (!x._cloudKey || !item._cloudKey || String(x._cloudKey) === String(item._cloudKey)));
+                        }
+                        if (idx > -1) mergedArr[idx] = item;
+                        else mergedArr.push(item);
+                    });
+                    localCollectionsCache[col] = mergedArr;
+                    if (maxMod > 0) _pendingSyncMaxTs[col] = Math.max(_pendingSyncMaxTs[col] || 0, maxMod);
+                    saveAndRenderLocal(col, mergedArr);
+                    repairedCols.push(col);
+                }
+            } else {
+                let fullSnap = await storeRef.child(col).once('value');
+                if (fullSnap && fullSnap.exists()) {
+                    let cloudArr = Object.values(fullSnap.val() || {}).filter(Boolean);
+                    if (col === 'treasury_moves') cloudArr = cloudArr.filter(m => !_isGhostTreasuryRecord(m));
+                    if (col === 'smart_notes') cloudArr = cloudArr.map(n => ({ ...n, id: String(n.id) }));
+                    let maxMod = 0;
+                    cloudArr.forEach(item => {
+                        let m = Number(item && item._lastModified || 0);
+                        if (m > maxMod) maxMod = m;
+                    });
+                    localCollectionsCache[col] = cloudArr;
+                    _pendingSyncMaxTs[col] = maxMod || getServerNow();
+                    saveAndRenderLocal(col, cloudArr);
+                    repairedCols.push(col);
+                }
+            }
+        }
+
+        if (!force) {
+            try { sessionStorage.setItem(sessionTsKey, String(Date.now())); } catch (e) {}
+        }
+        if (repairedCols.length > 0) {
+            showCloudStatus(`✅ تمت مطابقة البيانات تلقائياً (${repairedCols.length})`);
+        }
+        return true;
+    } catch (silentErr) {
+        // فحص صامت 100%: لا يؤثر على التطبيق ولا يُشغّل enforceSubscriptionBlock أبداً
+        return false;
+    } finally {
+        _isRunningParityCheck = false;
+    }
+}
+
+const _runProductsParityCheckOnce = () => _runFullParityCheck({ collections: ['products'], force: false, reason: 'legacy' });
+
 function saveAndRenderLocal(col, localArray) {
     if (col.includes('invoices') || col === 'treasury_moves' || col.includes('vouchers')) {
         localArray.sort((a, b) => {
@@ -3855,8 +4976,19 @@ function saveAndRenderLocal(col, localArray) {
             return window.Utils.extractSerialNum(b.id) - window.Utils.extractSerialNum(a.id);
         });
     }
-    _internalSetItem('seraj_' + col, JSON.stringify(localArray));
-    _internalSetItem('seraj_cloud_cache_' + col, JSON.stringify(localArray));
+    let serializedArr = JSON.stringify(localArray);
+    let atomicEntries = [
+        ['seraj_' + col, serializedArr],
+        ['seraj_cloud_cache_' + col, serializedArr]
+    ];
+    if (_pendingSyncMaxTs && _pendingSyncMaxTs[col] > 0) {
+        let prevMax = parseInt(localStorage.getItem('seraj_last_sync_ts_' + col) || '0', 10) || 0;
+        if (_pendingSyncMaxTs[col] > prevMax) {
+            atomicEntries.push(['seraj_last_sync_ts_' + col, String(_pendingSyncMaxTs[col])]);
+        }
+        delete _pendingSyncMaxTs[col];
+    }
+    _internalSetBatchAtomic(atomicEntries);
 
     let isEditingLocked = (typeof isEditingNow !== 'undefined' && Boolean(isEditingNow));
     emitSerajUpdate(col, 'cloud');
@@ -3966,6 +5098,41 @@ window.DB = {
         }
         showCloudStatus('⚡ جاري المزامنة الفورية مع السحابة...');
         return await flushOutboxQueue();
+    },
+
+    // رفع meta/system_epoch للمالك فقط بعد التأكد من اكتمال رفع جميع دفعات الطابور بنجاح
+    bumpSystemEpochAfterBulkSync: async function() {
+        try {
+            if (!window.SerajAuth || !window.SerajAuth.isOwner() || window.SerajAuth.isOfflineSinglePlan() || window.SerajAuth.isDemoPlan()) {
+                return false;
+            }
+            _flushAllDirtyTimersSync();
+            if (!cloudReady || !navigator.onLine || !window.dbCloud) return false;
+            if (_syncTimer) {
+                clearTimeout(_syncTimer);
+                _syncTimer = null;
+                _syncTargetTime = 0;
+            }
+            let ok = await flushOutboxQueue();
+            if (!ok || _getOutbox().length > 0) return false;
+
+            let storeRef = _getStoreCloudRef();
+            if (!storeRef) return false;
+
+            let prevLocalEpoch = Number(localStorage.getItem('seraj_system_epoch') || '0') || 0;
+            let newEpoch = Math.max(getServerNow(), prevLocalEpoch + 1);
+            // تحديث القيمة المحلية على جهاز المالك أولاً حتى لا يُجبر المالك على إعادة السحب على نفسه
+            _internalSetItem('seraj_system_epoch', String(newEpoch));
+            if (window.SerajMegaDB && typeof window.SerajMegaDB.set === 'function') {
+                await window.SerajMegaDB.set('seraj_system_epoch', String(newEpoch));
+            }
+            await storeRef.child('meta/system_epoch').set(newEpoch);
+            showCloudStatus('⚡ تم رفع المخزن وتحديث كافة أجهزة المحل بنجاح');
+            return true;
+        } catch (err) {
+            console.warn('bumpSystemEpochAfterBulkSync Warning:', err);
+            return false;
+        }
     },
 
     _pullFullCleanStateFromCloud: async function(autoReload = true) {
@@ -4110,8 +5277,14 @@ window.DB = {
             } else if (parts.length === 2) {
                 prefix = parts[0];
                 numPart = parseInt(parts[1], 10);
+            } else if (/^\d+$/.test(invNo)) {
+                let parsedNum = parseInt(invNo, 10);
+                if (!isNaN(parsedNum) && parsedNum >= 100 && parsedNum < 100000000) {
+                    prefix = 'LOCAL';
+                    numPart = parsedNum;
+                }
             }
-            if (prefix && !isNaN(numPart) && numPart >= 100) {
+            if (prefix && !isNaN(numPart) && numPart >= 100 && numPart < 100000000) {
                 if (!bucket[prefix] || numPart > bucket[prefix]) bucket[prefix] = numPart;
             }
         });
@@ -4959,8 +6132,10 @@ window.DB = {
         let invIdStr = String(inv.id);
         let invNoStr = String(inv.invoiceNo || inv.id);
         let escapedId = invIdStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        // قصر مطابقة النص على السند أحادي الفاتورة فقط لمنع مضاعفة سند متعدد الفواتير عند إعادة توزيعه بـ FIFO
-        let exactNoteRegex = new RegExp(`\\(فاتورة\\s*${escapedId}\\)`);
+        let escapedNo = invNoStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        let patternCore = (escapedNo && escapedNo !== escapedId) ? `(?:${escapedId}|${escapedNo})` : escapedId;
+        // قصر مطابقة النص على السند أحادي الفاتورة فقط بحدود دقيقة لمنع تداخل 100 مع 1000
+        let exactNoteRegex = new RegExp(`\\(فاتورة\\s*${patternCore}\\)`);
 
         validTransactions.forEach(t => {
             if (!t) return;
@@ -7447,7 +8622,12 @@ window.DB = {
             if (mInvNo && (mInvNo === invIdStr || mInvNo === invNoStr)) return true;
             if (m.notes) {
                 let notesStr = String(m.notes);
-                if (notesStr.includes(`#${invNoStr}`) || notesStr.includes(`#${invIdStr}`)) return true;
+                const matchHashExact = (tok) => {
+                    if (!tok) return false;
+                    let escTok = String(tok).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    return new RegExp(`#${escTok}(?![\\dA-Za-z-])`).test(notesStr);
+                };
+                if (matchHashExact(invNoStr) || matchHashExact(invIdStr)) return true;
             }
             return false;
         }) || null;
@@ -7507,8 +8687,9 @@ window.DB = {
                 if (!cleanM._cloudKey) cleanM._cloudKey = _getDocCloudKey(cleanM) || window.Utils.generateUUID('TR');
 
                 let idStr = String(cleanM.id);
-                if (seenIds.has(idStr)) return null;
-                seenIds.add(idStr);
+                let dedupKey = cleanM._cloudKey ? `${idStr}|${cleanM._cloudKey}` : idStr;
+                if (seenIds.has(dedupKey)) return null;
+                seenIds.add(dedupKey);
 
                 if (!cleanM.vault && cleanM.treasury) {
                     let v = String(cleanM.treasury).toLowerCase();
@@ -7580,10 +8761,10 @@ window.DB = {
     },
 
     getVaults: function() {
-        return this.recalculateVaultBalances(true);
+        return this.recalculateVaultBalances(true, false);
     },
 
-    saveVaults: function(data) {
+    saveVaults: function(data, pushToCloud = false) {
         if (this._isSavingVaults) return;
         let round2 = window.Utils.round2;
         let cleanVaults = {
@@ -7592,22 +8773,35 @@ window.DB = {
             wallet: round2(data?.wallet)
         };
         let newStr = JSON.stringify(cleanVaults);
-        if (newStr === localStorage.getItem('seraj_vaults_v2')) return;
+        let isSameLocal = (newStr === localStorage.getItem('seraj_vaults_v2'));
+        if (isSameLocal && !pushToCloud) return;
 
         this._isSavingVaults = true;
         try {
-            _internalSetItem('seraj_vaults_v2', newStr);
-            if (cloudReady && navigator.onLine && !window.SerajAuth.isOfflineSinglePlan() && window.SerajAuth.isOwner()) {
+            if (!isSameLocal) {
+                _internalSetItem('seraj_vaults_v2', newStr);
+                emitSerajUpdate('vaults_v2', 'local');
+            }
+            let canSafelyPushCloud = Boolean(
+                pushToCloud &&
+                cloudReady &&
+                navigator.onLine &&
+                !window.SerajAuth.isOfflineSinglePlan() &&
+                !window.SerajAuth.isDemoPlan() &&
+                !window._isHydratingMegaDB &&
+                !_isRunningParityCheck &&
+                _getOutbox().length === 0
+            );
+            if (canSafelyPushCloud) {
                 let ref = _getStoreCloudRef('vaults_v2');
                 if (ref) ref.set(cleanVaults).catch(() => {});
             }
-            emitSerajUpdate('vaults_v2', 'local');
         } finally {
             setTimeout(() => { this._isSavingVaults = false; }, 150);
         }
     },
 
-    recalculateVaultBalances: function(autoSave = true) {
+    recalculateVaultBalances: function(autoSave = true, pushToCloud = false) {
         let activeMoves = this.getTreasuryMoves(false, true);
         let vaults = { main: 0, insta: 0, wallet: 0 };
         let round2 = window.Utils.round2;
@@ -7620,7 +8814,7 @@ window.DB = {
         });
 
         if (autoSave && !this._isSavingVaults) {
-            this.saveVaults(vaults);
+            this.saveVaults(vaults, pushToCloud);
         }
         return vaults;
     },
@@ -8278,49 +9472,76 @@ window.DB = {
         // نسخة احتياطية إجبارية مسبقة قبل الاستعادة
         await this.exportOfflineDataJSON(false);
 
-        let now = getServerNow();
+        let prevLocalEpoch = Number(localStorage.getItem('seraj_system_epoch') || '0') || 0;
+        let newEpoch = Math.max(getServerNow(), prevLocalEpoch + 1);
+
         validKeys.forEach(k => {
             let val = sourceMap[k];
-            let strVal = typeof val === 'string' ? val : JSON.stringify(val);
-            _internalSetItem(k, strVal);
             let cleanCol = k.replace(/^seraj_/, '');
             if (SYNCED_COLLECTIONS.includes(cleanCol)) {
-                _internalSetItem('seraj_cloud_cache_' + cleanCol, strVal);
-                localCollectionsCache[cleanCol] = Array.isArray(val) ? val : safeParseJSON(strVal, []);
+                let arr = Array.isArray(val) ? val : safeParseJSON(val, []);
+                let normalizedArr = (Array.isArray(arr) ? arr : []).filter(Boolean).map(item => {
+                    let cleanItem = _sanitizeForFirebase({ ...item, _lastModified: newEpoch });
+                    if (cleanItem && !cleanItem._cloudKey && cleanItem.id !== undefined) {
+                        cleanItem._cloudKey = _getDocCloudKey(cleanItem);
+                    }
+                    return cleanItem;
+                }).filter(Boolean);
+                let strArr = JSON.stringify(normalizedArr);
+                _internalSetItem(k, strArr);
+                _internalSetItem('seraj_cloud_cache_' + cleanCol, strArr);
+                _internalSetItem('seraj_last_sync_ts_' + cleanCol, String(newEpoch));
+                localCollectionsCache[cleanCol] = normalizedArr;
+            } else {
+                let strVal = typeof val === 'string' ? val : JSON.stringify(val);
+                _internalSetItem(k, strVal);
             }
         });
 
         _saveOutbox([]);
+        this.migrateOldData();
 
-        // في الباقات السحابية: رفع البيانات المستعادة وتحديث system_epoch لإجبار الأجهزة الأوفلاين على التحديث
+        // في الباقات السحابية: رفع المجموعات المعقمة مجموعة تلو الأخرى ثم رفع system_epoch بعد تمام الرفع
+        let cloudPushFailed = false;
         if (!window.SerajAuth.isOfflineSinglePlan() && cloudReady && navigator.onLine) {
             let storeRef = _getStoreCloudRef();
             if (storeRef) {
                 try {
-                    let cloudPayload = {};
-                    SYNCED_COLLECTIONS.forEach(col => {
+                    showCloudStatus('⏳ جاري رفع النسخة المستعادة للسحابة وتحديث الأجهزة...');
+                    for (let i = 0; i < SYNCED_COLLECTIONS.length; i++) {
+                        let col = SYNCED_COLLECTIONS[i];
                         let arr = safeParseJSON(localStorage.getItem('seraj_' + col), []);
                         let objMap = {};
                         arr.forEach(item => {
                             if (item && item.id !== undefined) {
-                                item._lastModified = now;
-                                objMap[_getDocCloudKey(item)] = item;
+                                let cleanItem = _sanitizeForFirebase({ ...item, _lastModified: newEpoch });
+                                if (cleanItem) objMap[_getDocCloudKey(cleanItem)] = cleanItem;
                             }
                         });
-                        cloudPayload[col] = objMap;
-                    });
-                    cloudPayload.vaults_v2 = this.recalculateVaultBalances(false);
-                    cloudPayload.invoice_counters = safeParseJSON(localStorage.getItem('seraj_invoice_counters'), { sales: {}, purchases: {} });
-                    _internalSetItem('seraj_system_epoch', String(now));
-                    await storeRef.update(cloudPayload);
-                    await storeRef.child('meta/system_epoch').set(now);
+                        await storeRef.child(col).set(Object.keys(objMap).length > 0 ? objMap : null);
+                    }
+                    await storeRef.child('vaults_v2').set(_sanitizeForFirebase(this.recalculateVaultBalances(false)));
+                    await storeRef.child('invoice_counters').set(_sanitizeForFirebase(safeParseJSON(localStorage.getItem('seraj_invoice_counters'), { sales: {}, purchases: {} })));
+                    // تحديث القيمة المحلية على جهاز المالك أولاً قبل الكتابة للسحابة حتى لا يعيد السحب على نفسه
+                    _internalSetItem('seraj_system_epoch', String(newEpoch));
+                    await storeRef.child('meta/system_epoch').set(newEpoch);
                 } catch (e) {
+                    cloudPushFailed = true;
                     console.error('Restore Cloud Push Error:', e);
                 }
             }
         }
 
-        this.migrateOldData();
+        if (window.SerajMegaDB && typeof window.SerajMegaDB.setBatch === 'function' && window._serajRAM) {
+            let entries = [];
+            window._serajRAM.forEach((v, k) => {
+                if (String(k).startsWith('seraj_')) entries.push([k, v]);
+            });
+            if (entries.length > 0) await window.SerajMegaDB.setBatch(entries);
+        }
+        if (cloudPushFailed) {
+            window.SerajAlert('⚠️ تمت الاستعادة محلياً لكن تعذر إكمال الرفع السحابي لبقية الأجهزة — اضغط (مزامنة فورية الآن) بعد استقرار الإنترنت.', 'error');
+        }
         _broadcastTabChange('reload_required', 'all', null);
         window.SerajAlert('✅ تمت استعادة النسخة الاحتياطية بنجاح! سيتم إعادة تشغيل التطبيق الآن.', 'success', () => {
             window.location.reload();
@@ -8541,6 +9762,7 @@ window.DB = {
                 root.style.setProperty('--card-bg', solidCard);
                 root.style.setProperty('--card-bg-alt', solidCard);
                 root.style.setProperty('--card-bg-solid', solidCard);
+                root.style.setProperty('--input-bg', solidCard);
             }
             if (text) {
                 root.style.setProperty('--text-main', text);
@@ -8550,6 +9772,7 @@ window.DB = {
 
         let isLight = mode === 'light' || (text && !['#ffffff', '#fff', 'white'].includes(String(text).trim().toLowerCase()));
         root.classList.toggle('seraj-light-theme', Boolean(isLight));
+        root.style.colorScheme = isLight ? 'light' : 'dark';
     }
 };
 

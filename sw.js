@@ -3,7 +3,7 @@
 // مسارات نسبية (./) + مكتبات محلية للعمل أوفلاين 100% + Stale-While-Revalidate آمن
 // =========================================================================
 
-const CACHE_NAME = 'pos-commercial-v5-cache-03';
+const CACHE_NAME = 'pos-commercial-v5-cache-15';
 
 const urlsToCache = [
     './',
@@ -13,6 +13,7 @@ const urlsToCache = [
     './print_manager.js',
     './ai_brain.js',
     './manifest.json',
+    './icon-192.png',
     './icon.png',
 
     // المكتبات المحلية للعمل أوفلاين (Excel / PDF / Barcode)
